@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -39,8 +40,18 @@ PAGE = 200
 QUNA_FACES = (10000000, 2000000, 400000)
 # aion2.exchange collects Kina Chests on very few Servers; questlog.gg lists every Server, keyed by game server key.
 QUESTLOG_RATES = "https://questlog.gg/aion-2/api/trpc/auctionHouse.getExchangeRates"
+QUESTLOG_SERVERS = "https://questlog.gg/aion-2/api/trpc/auctionHouse.getServers"
+QUESTLOG_LISTINGS = "https://questlog.gg/aion-2/api/trpc/auctionHouse.getListings"
 QUESTLOG_CHEST_FACE = {516130001: 10000000, 516140001: 2000000, 516150001: 400000}
 QUNA_HISTORY_DAYS = 8
+WORLD_REGIONS = {
+    "nae": "North America East",
+    "naw": "North America West",
+    "eu": "Europe",
+    "la": "South America",
+    "as": "Asia",
+}
+WORLD_RACES = {1: "light", 2: "dark"}
 
 
 # The Actions runner clock can be an hour off (it was, on the US daylight-saving fallback).
@@ -631,6 +642,110 @@ def quna_file(servers_quna, fetched_at):
     return {"fetchedAt": fetched_at, "source": "https://aion2.exchange", "servers": servers_quna}
 
 
+def server_world_key(server):
+    """Region:race key joining a local Server to its World Market."""
+    race = "light" if server["faction"] == "Elyos" else "dark"
+    return f"{server['region_name']}:{race}"
+
+
+def build_target_by_id(recipes):
+    """Map race -> {rawOrCanonicalItemId: targetName} for World Market Dragon Lord target prices."""
+    by_race = {"light": {}, "dark": {}}
+    targets = {t["key"]: t for t in recipes.get("targets") or []}
+    for t in targets.values():
+        name = (recipes.get("items") or {}).get(t["key"], {}).get("name")
+        if name and t.get("race") in by_race:
+            by_race[t["race"]][t["key"]] = name
+    for raw_id, canon in (recipes.get("alias") or {}).items():
+        t = targets.get(canon)
+        if t and t.get("race") in by_race:
+            name = (recipes.get("items") or {}).get(canon, {}).get("name")
+            if name:
+                by_race[t["race"]][str(raw_id)] = name
+    return by_race
+
+
+def questlog_world():
+    """questlog.gg's World Market servers and listings ({servers, listings}), or None when unreadable."""
+    base, token = os.environ.get("UPLOAD_BASE_URL", "").rstrip("/"), os.environ.get("UPLOAD_TOKEN", "")
+    try:
+        if base and token:
+            req = urllib.request.Request(f"{base}/__questlog/world", headers={**UA, "Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = json.load(r)
+            if isinstance(data, dict) and isinstance(data.get("servers"), list) and isinstance(data.get("listings"), dict):
+                return data
+            raise ValueError("unexpected /__questlog/world response shape")
+        s_req = urllib.request.Request(QUESTLOG_SERVERS, headers=UA)
+        with urllib.request.urlopen(s_req, timeout=60) as r:
+            servers = [s for s in (json.load(r)["result"]["data"] or []) if isinstance(s, dict) and s.get("world") and isinstance(s.get("serverId"), int)]
+        if not servers:
+            return {"servers": [], "listings": {}}
+        procs = ",".join(["auctionHouse.getListings"] * len(servers))
+        inp = json.dumps({str(i): {"serverId": s["serverId"]} for i, s in enumerate(servers)}, separators=(",", ":"))
+        batch_url = f"{QUESTLOG_LISTINGS.replace('auctionHouse.getListings', procs)}?batch=1&input={urllib.parse.quote(inp)}"
+        l_req = urllib.request.Request(batch_url, headers=UA)
+        with urllib.request.urlopen(l_req, timeout=60) as r:
+            batch = json.load(r)
+        if not isinstance(batch, list) or len(batch) != len(servers):
+            raise ValueError("unexpected batched getListings response")
+        listings = {str(s["serverId"]): (batch[i].get("result") or {}).get("data") or [] for i, s in enumerate(servers)}
+        return {"servers": servers, "listings": listings}
+    except Exception as err:
+        print(f"questlog.gg World Market unreadable, keeping previous World Market prices: {err}", file=sys.stderr)
+        return None
+
+
+def build_world_data(raw_world, wanted_items, target_by_id, market_keys, unique_gear):
+    """Build compact World Market maps for prices.json and market.json from questlog.gg World Market listings."""
+    prices_world, market_world = {}, {}
+    raw_listings = (raw_world or {}).get("listings") or {}
+    for s in (raw_world or {}).get("servers") or []:
+        region = WORLD_REGIONS.get(str(s.get("region", "")).lower())
+        race = WORLD_RACES.get(s.get("race"))
+        if not region or not race or s.get("serverId") is None:
+            continue
+        sid = str(s["serverId"])
+        wkey = f"{region}:{race}"
+        rows = raw_listings.get(sid) or []
+        active = [r for r in rows if isinstance(r, dict) and (r.get("listings") or 0) > 0 and (r.get("minPrice") or 0) > 0]
+        if not active:
+            continue
+        updated_at = max((r.get("updatedAt") or "" for r in active), default="") or None
+        w_items, w_targets, w_market = {}, {}, {}
+        race_targets = (target_by_id or {}).get(race) or {}
+        unique_asks = sorted(r["minPrice"] for r in active if str(r.get("itemId")) in unique_gear)
+        unique_floor = next((round(p) for p in unique_asks if p >= unique_asks[len(unique_asks) // 2] / 4), None) if unique_asks else None
+        for r in active:
+            k = str(r["itemId"])
+            price = round(r["minPrice"])
+            listings = int(r["listings"])
+            ch = r.get("change24h")
+            # questlog.gg change24h is a decimal fraction (-0.14 = -14%).
+            ch_int = None if ch is None else round(ch * 100)
+            ch_1dp = None if ch is None else round(ch * 100, 1)
+            entry = [price, listings, ch_int]
+            if k in wanted_items:
+                w_items[k] = entry
+            tname = race_targets.get(k)
+            if tname and (tname not in w_targets or price < w_targets[tname][0]):
+                w_targets[tname] = entry
+            if k in market_keys:
+                w_market[k] = [price, listings, ch_1dp]
+        prices_world[wkey] = {
+            "id": sid,
+            **({"updatedAt": updated_at} if updated_at else {}),
+            "items": w_items,
+            "targets": w_targets,
+            "uniqueFloor": unique_floor,
+        }
+        market_world[wkey] = {
+            **({"updatedAt": updated_at} if updated_at else {}),
+            "items": w_market,
+        }
+    return prices_world, market_world
+
+
 def main():
     recipes = json.loads((ROOT / "data" / "recipes.json").read_text(encoding="utf-8"))
     shop = json.loads((ROOT / "data" / "shop.json").read_text(encoding="utf-8"))
@@ -687,6 +802,18 @@ def main():
     listed = [s for s in servers if str(s["server_id"]) in results]
     if failed:
         print(f"{len(failed)} Servers skipped, {len(stale)} kept their previous prices: {', '.join(failed)}", file=sys.stderr)
+    all_wanted_world = wanted_items | {m[0] for res in results.values() for c in res["crafts"].values() for st in c["steps"] for m in st["mats"]}
+    raw_world = questlog_world()
+    if raw_world is not None:
+        prices_world, market_world = build_world_data(
+            raw_world, all_wanted_world, build_target_by_id(recipes), set(market["names"]), unique_gear
+        )
+    else:
+        prices_world = prev_prices.get("world") or {}
+        market_world = prev.get("world") or {}
+    if market_world:
+        market["world"] = market_world
+        market["worldOf"] = {str(s["server_id"]): server_world_key(s) for s in listed}
     out = {
         "fetchedAt": fetched_at,
         **({"snapshotAt": price_snapshot_at} if price_snapshot_at else {}),
@@ -695,6 +822,7 @@ def main():
         "servers": [{"id": str(s["server_id"]), "gameKey": str(s["game_server_key"]), "name": s["name"], "region": s["region_name"],
                      "faction": s["faction"], "race": "light" if s["faction"] == "Elyos" else "dark"} for s in listed],
         "prices": results,
+        **({"world": prices_world} if prices_world else {}),
     }
     attach_quna_histories(quna, prev_quna)
     fill_from_questlog(quna, servers, questlog_rates(), fetched_at)
@@ -707,6 +835,7 @@ def main():
     collected = sum(1 for snap in quna.values() if snap.get("collected"))
     with_hist = sum(1 for snap in quna.values() if sum(1 for v in (snap.get("history") or {}).get("bestKinaPerQuna") or [] if v is not None) >= 2)
     print(f"{len(listed)} servers, {sum(len(v['items']) for v in results.values())} item prices, "
+          f"{len(prices_world)} World Markets, "
           f"{len(market['names'])} market materials, {len(market['days'])} days of history, {len(seeds)} graphs seeded, "
           f"{collected}/{len(quna)} Quna snapshots collected, {with_hist}/{len(quna)} with history sparks")
 

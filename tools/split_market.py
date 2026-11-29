@@ -19,17 +19,29 @@ def write_splits(directory, files):
         (directory / f"{sid}.json").write_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+def split_market_body(market, sid):
+    """Build one Server's data/market/<serverId>.json payload, attaching its World Market when present."""
+    stale = market.get("staleServers", {})
+    srv = market["servers"][sid]
+    world = market.get("world") or {}
+    wkey = (market.get("worldOf") or {}).get(sid)
+    body = {
+        "fetchedAt": stale.get(sid, market["fetchedAt"]),
+        "days": market["days"],
+        "items": {k: market["names"][k] + row + [srv["closes"].get(k, [])] for k, row in srv["items"].items()},
+    }
+    if wkey and wkey in world:
+        body["world"] = world[wkey]
+    return body
+
+
 def main():
     market = json.loads((ROOT / "data" / "market.json").read_text(encoding="utf-8"))
     # A Server whose refresh failed carries its previous data; its files say when that was fetched.
     stale = market.get("staleServers", {})
     write_splits(ROOT / "data" / "market", {
-        sid: {
-            "fetchedAt": stale.get(sid, market["fetchedAt"]),
-            "days": market["days"],
-            "items": {k: market["names"][k] + row + [srv["closes"].get(k, [])] for k, row in srv["items"].items()},
-        }
-        for sid, srv in market["servers"].items()
+        sid: split_market_body(market, sid)
+        for sid in market["servers"]
     })
     goods_path = ROOT / "data" / "goods.json"
     if goods_path.exists():
